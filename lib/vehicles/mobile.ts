@@ -1,4 +1,5 @@
 import { XMLParser } from "fast-xml-parser";
+import { unstable_cache } from "next/cache";
 import type { Vehicle, VehicleListOptions, VehiclesSource } from "./types";
 
 /**
@@ -14,16 +15,21 @@ import type { Vehicle, VehicleListOptions, VehiclesSource } from "./types";
  *   MOBILE_DE_SELLER_ID      (optional — default 3318917 = Neue Welt Automobile)
  *   VEHICLES_SOURCE=mobile   (schaltet diesen Adapter ein)
  *
- * Caching: Fetch läuft über Next.js mit revalidate 900s (15 Minuten).
- * Preisänderungen, neue Inserate und gelöschte Inserate schlagen also
- * spätestens nach 15 Minuten auf der Site auf.
+ * Caching:
+ *  - Bestandsliste: Next.js-Fetch-Cache mit revalidate 60 s.
+ *  - Detailseite/Exposé: Einzelinserat wird per Ad-ID direkt und ungecacht
+ *    geladen. Dadurch ist der Preis dort immer aktuell und ein Fahrzeug
+ *    ist auch dann erreichbar, wenn es in der (gecachten) Liste noch fehlt.
  */
 
 const BASE = "https://services.mobile.de/search-api/search";
 const AD_DETAIL = "https://services.mobile.de/search-api/ad";
 const DEFAULT_SELLER_ID = "3318917";
 const PAGE_SIZE = 100; // Max per docs
-const REVALIDATE_SECONDS = 900;
+// Liste (Bestand/Startseite): max. 60 s alt. Einzelinserat (Detailseite,
+// Exposé): immer live von mobile.de, damit Preisänderungen sofort sichtbar sind.
+const REVALIDATE_SECONDS = 60;
+const FETCH_RETRIES = 2;
 
 type XmlAttr = { "@_value"?: string | number };
 type XmlKey = { "@_key"?: string };
@@ -232,14 +238,7 @@ function mapAdToVehicle(ad: XmlAd): Vehicle | null {
   const vatRateStr = readAttr(ad["ad:price"]?.["ad:vat-rate"]);
   const vatRate = vatRateStr ? Number(vatRateStr) : undefined;
 
-  const rawDescription = ad["ad:description"];
-  let description: string | undefined;
-  if (typeof rawDescription === "string") {
-    description = rawDescription.trim();
-  } else if (rawDescription && typeof rawDescription === "object") {
-    description = rawDescription["#text"]?.trim();
-  }
-  if (!description) description = undefined;
+  const description = readDescription(ad["ad:description"]);
 
   const { main, all } = pickBestImage(ad["ad:images"]);
 
@@ -252,7 +251,9 @@ function mapAdToVehicle(ad: XmlAd): Vehicle | null {
 
   const slug = `${slugify(brand)}-${slugify(model || "fahrzeug")}-${id}`;
 
-  const detailUrl = ad["ad:detail-page"]?.["@_url"];
+  const detailUrl =
+    ad["ad:detail-page"]?.["@_url"] ??
+    `https://suchen.mobile.de/fahrzeuge/details.html?id=${encodeURIComponent(id)}`;
   const creationDate = readAttr(ad["ad:creation-date"]);
   const modificationDate = readAttr(ad["ad:modification-date"]);
 
@@ -284,78 +285,14 @@ function mapAdToVehicle(ad: XmlAd): Vehicle | null {
   };
 }
 
-function buildAuthHeader(): string | null {
-  const user = process.env.MOBILE_DE_USERNAME;
-  const pass = process.env.MOBILE_DE_PASSWORD;
-  if (!user || !pass) return null;
-  const token = Buffer.from(`${user}:${pass}`).toString("base64");
-  return `Basic ${token}`;
-}
+const COMMON_HEADERS = {
+  Accept: "application/xml, text/xml, */*",
+  "Accept-Language": "de-DE,de;q=0.9,en;q=0.1",
+  "User-Agent": "NeueWeltAutomobile-Website/1.0 (+https://neuewelt.vercel.app)",
+};
 
-async function fetchPage(sellerId: string, page: number): Promise<XmlSearchResult | null> {
-  const auth = buildAuthHeader();
-  if (!auth) return null;
-
-  const url = `${BASE}?seller.id=${encodeURIComponent(sellerId)}&page.size=${PAGE_SIZE}&page.number=${page}`;
-
-  const res = await fetch(url, {
-    headers: {
-      Authorization: auth,
-      Accept: "application/xml, text/xml, */*",
-      "Accept-Language": "de-DE,de;q=0.9,en;q=0.1",
-      "User-Agent": "NeueWeltAutomobile-Website/1.0 (+https://neuewelt.vercel.app)",
-    },
-    // 15-Minuten-Cache. Preis- und Bestandsänderungen schlagen also nach spätestens 15 min auf.
-    next: { revalidate: REVALIDATE_SECONDS, tags: ["mobile-de"] },
-  });
-
-  if (!res.ok) {
-    console.error(`[mobile.de] HTTP ${res.status} auf page ${page}`);
-    return null;
-  }
-
-  const xml = await res.text();
-  const parser = new XMLParser({
-    ignoreAttributes: false,
-    attributeNamePrefix: "@_",
-    textNodeName: "#text",
-    parseAttributeValue: false,
-    parseTagValue: false,
-    trimValues: true,
-    processEntities: true,
-  });
-
-  try {
-    return parser.parse(xml) as XmlSearchResult;
-  } catch (err) {
-    console.error("[mobile.de] XML parse error:", err);
-    return null;
-  }
-}
-
-async function fetchAdDetails(adId: string): Promise<{ images: string[]; description?: string }> {
-  const auth = buildAuthHeader();
-  if (!auth) return { images: [] };
-
-  const url = `${AD_DETAIL}/${encodeURIComponent(adId)}`;
-
-  const res = await fetch(url, {
-    headers: {
-      Authorization: auth,
-      Accept: "application/xml, text/xml, */*",
-      "Accept-Language": "de-DE,de;q=0.9,en;q=0.1",
-      "User-Agent": "NeueWeltAutomobile-Website/1.0 (+https://neuewelt.vercel.app)",
-    },
-    next: { revalidate: REVALIDATE_SECONDS, tags: ["mobile-de"] },
-  });
-
-  if (!res.ok) {
-    console.error(`[mobile.de] ad detail HTTP ${res.status} für ${adId}`);
-    return { images: [] };
-  }
-
-  const xml = await res.text();
-  const parser = new XMLParser({
+function makeParser(): XMLParser {
+  return new XMLParser({
     ignoreAttributes: false,
     attributeNamePrefix: "@_",
     textNodeName: "#text",
@@ -365,65 +302,154 @@ async function fetchAdDetails(adId: string): Promise<{ images: string[]; descrip
     processEntities: true,
     cdataPropName: "#cdata",
   });
+}
 
-  try {
-    const parsed = parser.parse(xml) as {
-      "ad:ad"?: XmlAd;
-    };
-    const ad = parsed["ad:ad"];
-    if (!ad) return { images: [] };
-
-    const { all } = pickBestImage(ad["ad:images"]);
-
-    const rawDesc = ad["ad:description"] as
-      | string
-      | { "#text"?: string; "#cdata"?: string }
-      | undefined;
-    let description: string | undefined;
-    if (typeof rawDesc === "string") {
-      description = rawDesc.trim();
-    } else if (rawDesc && typeof rawDesc === "object") {
-      description = (rawDesc["#cdata"] ?? rawDesc["#text"] ?? "").toString().trim();
+/**
+ * Fetch mit Retry. Gibt bei 404 `{ notFound: true }` zurück, bei anderen
+ * Fehlern (Timeout, 429, 5xx) nach allen Versuchen `null`.
+ */
+async function fetchXml(
+  url: string,
+  init: RequestInit & { next?: { revalidate?: number; tags?: string[] } }
+): Promise<{ xml: string } | { notFound: true } | null> {
+  const auth = buildAuthHeader();
+  if (!auth) return null;
+  for (let attempt = 0; attempt <= FETCH_RETRIES; attempt++) {
+    try {
+      const res = await fetch(url, {
+        ...init,
+        headers: { ...COMMON_HEADERS, Authorization: auth },
+      });
+      if (res.ok) return { xml: await res.text() };
+      if (res.status === 404) return { notFound: true };
+      console.error(`[mobile.de] HTTP ${res.status} für ${url} (Versuch ${attempt + 1})`);
+    } catch (err) {
+      console.error(`[mobile.de] Fetch-Fehler für ${url} (Versuch ${attempt + 1}):`, err);
     }
-    if (!description) description = undefined;
+    if (attempt < FETCH_RETRIES) await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
+  }
+  return null;
+}
 
-    return { images: all, description };
+/** Ad-ID aus dem Slug lesen (letzter Zahlenblock, beliebige Länge). */
+export function adIdFromSlug(slug: string): string | undefined {
+  return /(?:^|-)(\d{5,})$/.exec(slug)?.[1];
+}
+
+function readDescription(raw: unknown): string | undefined {
+  let d: string | undefined;
+  if (typeof raw === "string") d = raw;
+  else if (raw && typeof raw === "object") {
+    const o = raw as { "#cdata"?: unknown; "#text"?: unknown };
+    d = String(o["#cdata"] ?? o["#text"] ?? "");
+  }
+  d = d?.trim();
+  return d ? d : undefined;
+}
+
+function buildAuthHeader(): string | null {
+  const user = process.env.MOBILE_DE_USERNAME;
+  const pass = process.env.MOBILE_DE_PASSWORD;
+  if (!user || !pass) return null;
+  const token = Buffer.from(`${user}:${pass}`).toString("base64");
+  return `Basic ${token}`;
+}
+
+async function fetchPage(sellerId: string, page: number): Promise<XmlSearchResult | null> {
+  const url = `${BASE}?seller.id=${encodeURIComponent(sellerId)}&page.size=${PAGE_SIZE}&page.number=${page}`;
+  // Seiten bewusst NICHT einzeln cachen: Jede Seite hätte sonst einen eigenen
+  // Cache-Zeitpunkt. Ändert der Händler ein Inserat (z. B. den Preis), ver-
+  // schiebt sich die Sortierung bei mobile.de und Fahrzeuge rutschen zwischen
+  // unterschiedlich alten Seiten durch -> fehlen in der Liste -> 404.
+  // Gecacht wird stattdessen der komplette, in einem Rutsch geladene Bestand.
+  const res = await fetchXml(url, { cache: "no-store" });
+  if (!res || "notFound" in res) return null;
+  try {
+    return makeParser().parse(res.xml) as XmlSearchResult;
   } catch (err) {
-    console.error("[mobile.de] ad detail XML parse error:", err);
-    return { images: [] };
+    console.error("[mobile.de] XML parse error:", err);
+    return null;
   }
 }
 
-async function fetchAllAds(sellerId: string): Promise<Vehicle[]> {
+/**
+ * Einzelnes Inserat live (ohne Cache) über den Ad-Endpoint laden.
+ * - Vehicle: Inserat gefunden
+ * - "gone":  mobile.de meldet 404 (Inserat gelöscht/deaktiviert)
+ * - null:    technischer Fehler, Aufrufer soll auf die Liste zurückfallen
+ */
+async function fetchAdById(adId: string): Promise<Vehicle | "gone" | null> {
+  const res = await fetchXml(`${AD_DETAIL}/${encodeURIComponent(adId)}`, {
+    cache: "no-store",
+  });
+  if (!res) return null;
+  if ("notFound" in res) return "gone";
+  try {
+    const parsed = makeParser().parse(res.xml) as { "ad:ad"?: XmlAd };
+    const ad = parsed["ad:ad"];
+    if (!ad) return null;
+    if (!ad["@_key"]) ad["@_key"] = adId;
+    return mapAdToVehicle(ad);
+  } catch (err) {
+    console.error("[mobile.de] ad detail XML parse error:", err);
+    return null;
+  }
+}
+
+async function fetchAllAdsLive(sellerId: string, strict: boolean): Promise<Vehicle[]> {
   const first = await fetchPage(sellerId, 1);
   const root = first?.["search:search-result"];
-  if (!root) return [];
-
-  const maxPages = Number(root["search:max-pages"] ?? 1) || 1;
-
-  const firstAds = asArray(root["search:ads"]?.["ad:ad"]);
-  const allPages: XmlAd[][] = [firstAds];
-
-  if (maxPages > 1) {
-    const pagePromises = [];
-    for (let p = 2; p <= maxPages; p++) {
-      pagePromises.push(fetchPage(sellerId, p));
-    }
-    const rest = await Promise.all(pagePromises);
-    for (const r of rest) {
-      const ads = asArray(r?.["search:search-result"]?.["search:ads"]?.["ad:ad"]);
-      if (ads.length) allPages.push(ads);
-    }
+  if (!root) {
+    if (strict) throw new Error("[mobile.de] Seite 1 nicht ladbar");
+    return [];
   }
 
+  const maxPages = Number(root["search:max-pages"] ?? 1) || 1;
+  const total = Number(root["search:total"] ?? 0) || 0;
+
+  const allPages: XmlAd[][] = [asArray(root["search:ads"]?.["ad:ad"])];
+  // Seiten nacheinander laden: parallele Requests lösen bei mobile.de
+  // gelegentlich Rate-Limits aus, wodurch ganze Seiten (= ~100 Fahrzeuge)
+  // fehlten.
+  for (let p = 2; p <= maxPages; p++) {
+    const r = await fetchPage(sellerId, p);
+    if (!r && strict) throw new Error(`[mobile.de] Seite ${p} nicht ladbar`);
+    const ads = asArray(r?.["search:search-result"]?.["search:ads"]?.["ad:ad"]);
+    if (ads.length) allPages.push(ads);
+  }
+
+  const seen = new Set<string>();
   const vehicles: Vehicle[] = [];
   for (const page of allPages) {
     for (const ad of page) {
       const mapped = mapAdToVehicle(ad);
-      if (mapped) vehicles.push(mapped);
+      if (!mapped || seen.has(mapped.mobileAdId!)) continue;
+      seen.add(mapped.mobileAdId!);
+      vehicles.push(mapped);
     }
   }
+  if (total && vehicles.length < total) {
+    console.warn(`[mobile.de] Nur ${vehicles.length} von ${total} Inseraten geladen`);
+  }
   return vehicles;
+}
+
+// Kompletter Bestand als ein konsistenter Snapshot, 60 s gecacht. Bei
+// Fehlern wird nichts gecacht (Exception), damit kein unvollständiger
+// Bestand hängen bleibt.
+const fetchAllAdsCached = unstable_cache(
+  async (sellerId: string) => fetchAllAdsLive(sellerId, true),
+  ["mobile-de-all-ads-v2"],
+  { revalidate: REVALIDATE_SECONDS, tags: ["mobile-de"] }
+);
+
+async function fetchAllAds(sellerId: string): Promise<Vehicle[]> {
+  try {
+    return await fetchAllAdsCached(sellerId);
+  } catch (err) {
+    console.error("[mobile.de] Bestand unvollständig, lade ungecacht:", err);
+    return fetchAllAdsLive(sellerId, false);
+  }
 }
 
 function sortVehicles(list: Vehicle[], sort?: VehicleListOptions["sort"]): Vehicle[] {
@@ -469,29 +495,23 @@ export const mobileSource: VehiclesSource = {
   },
 
   async get(slug: string) {
+    const adId = adIdFromSlug(slug);
+
+    // 1) Primär: Inserat direkt per ID live laden. Unabhängig von Paginierung,
+    //    Cache und Slug-Text (Marke/Modell können sich auf mobile.de ändern).
+    if (adId) {
+      const direct = await fetchAdById(adId);
+      if (direct === "gone") return null;
+      if (direct) return direct;
+    }
+
+    // 2) Fallback bei technischem Fehler: aus der Bestandsliste suchen.
     const sellerId = process.env.MOBILE_DE_SELLER_ID || DEFAULT_SELLER_ID;
     const all = await fetchAllAds(sellerId);
-    let match = all.find((v) => v.slug === slug);
-    if (!match) {
-      const trailingId = slug.match(/(\d{10,})$/)?.[1];
-      if (trailingId) match = all.find((v) => v.mobileAdId === trailingId);
-    }
-    if (!match) return null;
-
-    // Für die Detailseite: Komplette Galerie und Fließtext-Beschreibung
-    // vom einzelnen Ad-Endpoint nachladen. Die Search-API gibt in der Liste
-    // nur ein Preview-Bild pro Inserat und die Beschreibung oft gekürzt.
-    if (match.mobileAdId) {
-      const { images: allImages, description: detailDesc } = await fetchAdDetails(match.mobileAdId);
-      const enriched: Vehicle = { ...match };
-      if (allImages.length > 0) {
-        enriched.image = allImages[0] || match.image;
-        enriched.images = allImages;
-      }
-      if (detailDesc) enriched.description = detailDesc;
-      return enriched;
-    }
-
-    return match;
+    return (
+      all.find((v) => v.slug === slug) ??
+      (adId ? all.find((v) => v.mobileAdId === adId) : undefined) ??
+      null
+    );
   },
 };

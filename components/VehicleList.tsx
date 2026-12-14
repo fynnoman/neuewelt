@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useMemo, useState } from "react";
 import { motion } from "framer-motion";
 import type { Vehicle } from "@/lib/vehicles";
-import { SEGMENTS } from "@/lib/vehicles";
+import { SEGMENTS } from "@/lib/vehicles/types";
 
 function matchesSegment(v: Vehicle, seg: string): boolean {
   if (!seg || seg === "alle") return true;

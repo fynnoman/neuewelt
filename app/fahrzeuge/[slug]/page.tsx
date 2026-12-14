@@ -1,15 +1,14 @@
 import Link from "next/link";
-import { notFound } from "next/navigation";
+import { notFound, redirect } from "next/navigation";
 import { getVehicle } from "@/lib/vehicles";
 import { SITE } from "@/lib/site";
 import VehicleGallery from "@/components/VehicleGallery";
 import VehicleFinanceCalculator from "@/components/VehicleFinanceCalculator";
 
-// ISR: Seite spätestens alle 15 Minuten neu generieren. Daten aus mobile.de
-// werden auf Fetch-Ebene identisch gecacht; neue und geänderte Inserate
-// erscheinen also ohne Rebuild.
-export const revalidate = 900;
-export const dynamicParams = true;
+// Immer dynamisch rendern: Das Inserat wird bei jedem Aufruf live von
+// mobile.de geladen. So sind Preisänderungen sofort sichtbar und ein 404
+// wird nie zwischengespeichert (vorher ISR mit 15 min Cache).
+export const dynamic = "force-dynamic";
 
 type Props = { params: Promise<{ slug: string }> };
 
@@ -17,6 +16,8 @@ export default async function VehiclePage({ params }: Props) {
   const { slug } = await params;
   const v = await getVehicle(slug);
   if (!v) return notFound();
+  // Alter Link (Marke/Modell auf mobile.de geändert): auf aktuelle URL leiten.
+  if (v.slug !== slug) redirect(`/fahrzeuge/${v.slug}`);
 
   const gallery = v.images && v.images.length > 0 ? v.images : v.image ? [v.image] : [];
 

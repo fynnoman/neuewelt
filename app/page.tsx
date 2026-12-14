@@ -29,7 +29,7 @@ const PROZESS = [
 
 // ISR: Startseite spätestens alle 15 Minuten neu rendern, damit neue Fahrzeuge
 // aus mobile.de dort erscheinen.
-export const revalidate = 900;
+export const revalidate = 60;
 
 export default async function Home() {
   const latest = await getVehicles({ limit: 6, sort: "preis-ab" });
